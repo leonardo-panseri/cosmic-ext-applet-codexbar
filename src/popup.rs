@@ -11,7 +11,7 @@
 use std::rc::Rc;
 
 use cosmic::iced::keyboard::{self, Key, key::Named};
-use cosmic::iced::widget::{progress_bar, stack, svg};
+use cosmic::iced::widget::{stack, svg};
 use cosmic::iced::{Alignment, Border, Color, Length};
 use cosmic::prelude::*;
 use cosmic::widget::segmented_button::{self, SingleSelectModel};
@@ -38,8 +38,12 @@ const TABS_THAT_FIT: usize = 6;
 const TAB_LOGO: u16 = 20;
 const PAGE_LOGO: u16 = 28;
 const DOT: f32 = 8.0;
-const BAR_GIRTH: f32 = 8.0;
-const PACE_TICK: f32 = 4.0;
+const RING_SIZE: f32 = 20.0;
+const RING_RADIUS: f32 = 8.5;
+const RING_STROKE: f32 = 2.5;
+const RING_GREEN: &str = "#579e4f";
+const RING_WARNING: &str = "#e5a91f";
+const RING_TRACK: &str = "#71717a";
 /// Inside tooltips, which libcosmic draws tight around their text. iced pads all four sides
 /// alike, so the sides get [`TOOLTIP_SIDES`] more.
 const TOOLTIP_PADDING: f32 = 8.0;
@@ -261,13 +265,7 @@ fn page<'a>(entry: &'a Entry, spending: Option<&'a Spending>) -> Element<'a, Mes
     }
 
     if !entry.windows.is_empty() {
-        let windows = entry
-            .windows
-            .iter()
-            .fold(widget::Column::new().spacing(16), |column, window| {
-                column.push(window_view(window))
-            });
-        page = page.push(section(fl!("usage"), windows));
+        page = page.push(section(fl!("usage"), windows_view(&entry.windows)));
     }
 
     let credits: Vec<_> = [
@@ -425,60 +423,184 @@ fn rows<'a>(rows: Vec<(String, String)>) -> Element<'a, Message> {
         .into()
 }
 
-/// The label, the bar, then the usage and the reset time on one line.
-fn window_view(window: &Window) -> Element<'_, Message> {
-    let mut column = widget::Column::new().spacing(6);
-    if !window.label.is_empty() {
-        column = column.push(widget::text::body(window.label.as_str()));
-    }
-    let mut footer = widget::Row::new()
-        .spacing(8)
-        .push(widget::text::caption(usage_text(window)).width(Length::Fill));
-    if !window.reset_text.is_empty() {
-        footer = footer.push(widget::text::caption(window.reset_text.as_str()));
-    }
-    column.push(bar(window)).push(footer).into()
+/// Groups windows by model family (e.g. "Gemini Models", "Claude and GPT models") when present,
+/// sorting weekly limits before 5h limits to match Antigravity's Usage layout.
+fn windows_view(windows: &[Window]) -> Element<'_, Message> {
+    let groups = group_windows(windows);
+    groups
+        .into_iter()
+        .fold(widget::Column::new().spacing(16), |column, (heading, items)| {
+            let mut group = widget::Column::new().spacing(12);
+            if let Some(heading) = heading {
+                let mut row = widget::Row::new().spacing(6).align_y(Alignment::Center);
+                for (provider, color) in group_icons(heading) {
+                    if let Some(logo) = icons::provider(provider) {
+                        let color = *color;
+                        row = row.push(
+                            icon::icon(logo)
+                                .size(14)
+                                .class(cosmic::theme::Svg::Custom(Rc::new(move |_| svg::Style {
+                                    color: Some(color),
+                                }))),
+                        );
+                    }
+                }
+                row = row.push(widget::text::heading(heading));
+                group = group.push(row);
+            }
+            for (label, window) in items {
+                group = group.push(window_view(window, label));
+            }
+            column.push(group)
+        })
+        .into()
 }
 
-/// The progress bar, with a tick where usage is expected to be by now and the pace as a
-/// tooltip.
-fn bar(window: &Window) -> Element<'_, Message> {
-    let class = if window.warning {
-        cosmic::theme::ProgressBar::Danger
+/// Provider icon ids and brand colours to show next to a model-family heading.
+fn group_icons(heading: &str) -> &'static [(&'static str, Color)] {
+    const GEMINI: [(&str, Color); 1] = [("gemini", Color::from_rgb(0x8a as f32 / 255.0, 0xb4 as f32 / 255.0, 0xf8 as f32 / 255.0))];
+    const CLAUDE_GPT: [(&str, Color); 2] = [
+        ("claude", Color::from_rgb(0xd9 as f32 / 255.0, 0x77 as f32 / 255.0, 0x57 as f32 / 255.0)),
+        ("codex", Color::from_rgb(0x10 as f32 / 255.0, 0xa3 as f32 / 255.0, 0x7f as f32 / 255.0)),
+    ];
+    match heading {
+        "Gemini Models" => &GEMINI,
+        "Claude and GPT models" => &CLAUDE_GPT,
+        _ => &[],
+    }
+}
+
+/// Splits a window label into `(group_heading, clean_limit_label)`.
+fn split_window_label(label: &str) -> (Option<&'static str>, String) {
+    let (group, rest) = if let Some(rest) = label.strip_prefix("Gemini ") {
+        (Some("Gemini Models"), rest.trim())
+    } else if let Some(rest) = label.strip_prefix("Claude/GPT ") {
+        (Some("Claude and GPT models"), rest.trim())
     } else {
-        cosmic::theme::ProgressBar::Primary
+        return (None, label.to_owned());
     };
-    let progress = progress_bar(0.0..=100.0, percent(window.display_value))
-        .girth(BAR_GIRTH)
-        .class(class);
-    let bar: Element<'_, Message> = match pace_marker(window) {
-        None => progress.into(),
-        Some(at) => {
-            let before = portion(at);
-            let tick = widget::container(widget::Space::new())
-                .width(Length::Fixed(PACE_TICK))
-                .height(Length::Fill)
-                .class(cosmic::theme::Container::custom(|theme| {
-                    // The popup's own layer: translucent under frosted glass, as libcosmic's widgets pick.
-                    let mut color: Color = theme.cosmic().background(theme.transparent).on.into();
-                    color.a = 0.7;
-                    widget::container::Style {
-                        background: Some(color.into()),
-                        ..widget::container::Style::default()
-                    }
-                }));
-            stack![
-                progress,
-                widget::Row::new()
-                    .height(Length::Fixed(BAR_GIRTH))
-                    .push_maybe(spacer(before))
-                    .push(tick)
-                    .push_maybe(spacer(1000 - before)),
-            ]
-            .into()
+    let clean = match rest.to_ascii_lowercase().as_str() {
+        "weekly" => "Weekly limit".to_owned(),
+        "5-hour" | "5 hour" | "5h" => "5h limit".to_owned(),
+        _ => rest.to_owned(),
+    };
+    (group, clean)
+}
+
+/// Groups windows by model family in display order, with weekly limits before 5h limits.
+fn group_windows(windows: &[Window]) -> Vec<(Option<&'static str>, Vec<(String, &Window)>)> {
+    let mut groups: Vec<(Option<&'static str>, Vec<(String, &Window)>)> = Vec::new();
+    for window in windows {
+        let (heading, label) = split_window_label(&window.label);
+        if let Some((_, items)) = groups.iter_mut().find(|(h, _)| *h == heading) {
+            items.push((label, window));
+        } else {
+            groups.push((heading, vec![(label, window)]));
         }
+    }
+    let group_rank = |h: Option<&'static str>| match h {
+        Some("Gemini Models") => 0,
+        Some("Claude and GPT models") => 1,
+        Some(_) => 2,
+        None => 3,
     };
-    tip(bar, pace_view(pace_tip(window)), tooltip::Position::Top)
+    groups.sort_by_key(|(h, _)| group_rank(*h));
+    for (heading, items) in &mut groups {
+        if heading.is_some() {
+            items.sort_by_key(|(label, _)| match label.as_str() {
+                "Weekly limit" => 0,
+                "5h limit" => 1,
+                _ => 2,
+            });
+        }
+    }
+    groups
+}
+
+/// The label and reset time on the left; the usage percentage and circular ring on the right,
+/// with the pace as a tooltip.
+fn window_view<'a>(window: &'a Window, label: String) -> Element<'a, Message> {
+    let mut left = widget::Column::new().spacing(2).width(Length::Fill);
+    if !label.is_empty() {
+        left = left.push(widget::text::body(label));
+    }
+    if !window.reset_text.is_empty()
+        && !window
+            .reset_text
+            .eq_ignore_ascii_case("Reset time unavailable")
+    {
+        left = left.push(widget::text::caption(window.reset_text.as_str()));
+    }
+
+    let warning = is_low_quota(window);
+    let mut usage = widget::text::body(usage_text(window));
+    if warning {
+        usage = usage.class(cosmic::theme::Text::Custom(|theme| {
+            let color = if theme.cosmic().is_dark {
+                Color::from_rgb8(0xe5, 0xa9, 0x1f)
+            } else {
+                Color::from_rgb8(0xb4, 0x53, 0x09)
+            };
+            cosmic::iced::widget::text::Style {
+                color: Some(color),
+                ..cosmic::iced::widget::text::Catalog::style(theme, &cosmic::theme::Text::Default)
+            }
+        }));
+    }
+
+    let right = widget::Row::new()
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .push(usage)
+        .push(ring(percent(window.display_value), warning));
+
+    let row = widget::Row::new()
+        .spacing(12)
+        .align_y(Alignment::Start)
+        .push(left)
+        .push(right);
+
+    tip(row, pace_view(pace_tip(window)), tooltip::Position::Top)
+}
+
+/// Whether a window should be highlighted in the warning colour.
+#[must_use]
+pub fn is_low_quota(window: &Window) -> bool {
+    if window.warning {
+        return true;
+    }
+    if window.display_suffix == "used" {
+        window.display_value >= 80.0
+    } else {
+        window.display_value <= 20.0
+    }
+}
+
+/// A circular progress ring starting at 12 o'clock and sweeping clockwise.
+fn ring<'a>(value: f32, warning: bool) -> Element<'a, Message> {
+    let handle = svg::Handle::from_memory(ring_svg(value, warning).into_bytes());
+    svg(handle)
+        .width(Length::Fixed(RING_SIZE))
+        .height(Length::Fixed(RING_SIZE))
+        .into()
+}
+
+/// Renders an SVG circular progress ring for `value` (0..=100).
+pub fn ring_svg(value: f32, warning: bool) -> String {
+    let pct = value.clamp(0.0, 100.0);
+    let circumference = 2.0 * std::f32::consts::PI * RING_RADIUS;
+    let filled = circumference * (pct / 100.0);
+    let color = if warning { RING_WARNING } else { RING_GREEN };
+    let arc = if pct > 0.0 {
+        format!(
+            r#"<circle cx="12" cy="12" r="{RING_RADIUS}" fill="none" stroke="{color}" stroke-width="{RING_STROKE}" stroke-dasharray="{filled:.2} {circumference:.2}" stroke-linecap="round" transform="rotate(-90 12 12)"/>"#,
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="{RING_RADIUS}" fill="none" stroke="{RING_TRACK}" stroke-opacity="0.45" stroke-width="{RING_STROKE}"/>{arc}</svg>"#,
+    )
 }
 
 /// The pace tooltip: the verdict, in the warning colour when over pace, over the comparison the
@@ -712,6 +834,7 @@ pub fn usage_text(window: &Window) -> String {
 
 /// Where the pace tick goes on the bar: the usage expected by now, as a share of the bar. The
 /// bar shows what's left unless `displaySuffix` is `used`.
+#[allow(dead_code)]
 pub fn pace_marker(window: &Window) -> Option<f32> {
     let expected = window.pace_expected?;
     let at = if window.display_suffix == "used" {
@@ -1374,5 +1497,111 @@ mod tests {
             repeat: true,
         };
         assert!(shortcut(held).is_none());
+    }
+
+    #[test]
+    fn groups_antigravity_windows_with_weekly_first() {
+        let windows = vec![
+            Window {
+                label: "Gemini 5-hour".into(),
+                ..Window::default()
+            },
+            Window {
+                label: "Claude/GPT weekly".into(),
+                ..Window::default()
+            },
+            Window {
+                label: "Gemini weekly".into(),
+                ..Window::default()
+            },
+            Window {
+                label: "Claude/GPT 5-hour".into(),
+                ..Window::default()
+            },
+        ];
+        let grouped: Vec<(Option<&str>, Vec<String>)> = group_windows(&windows)
+            .into_iter()
+            .map(|(h, items)| (h, items.into_iter().map(|(label, _)| label).collect()))
+            .collect();
+        assert_eq!(
+            grouped,
+            vec![
+                (
+                    Some("Gemini Models"),
+                    vec!["Weekly limit".into(), "5h limit".into()]
+                ),
+                (
+                    Some("Claude and GPT models"),
+                    vec!["Weekly limit".into(), "5h limit".into()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_antigravity_windows_stay_ungrouped() {
+        let windows = vec![
+            Window {
+                label: "5 hour".into(),
+                ..Window::default()
+            },
+            Window {
+                label: "7 day".into(),
+                ..Window::default()
+            },
+        ];
+        let grouped: Vec<(Option<&str>, Vec<String>)> = group_windows(&windows)
+            .into_iter()
+            .map(|(h, items)| (h, items.into_iter().map(|(label, _)| label).collect()))
+            .collect();
+        assert_eq!(
+            grouped,
+            vec![(None, vec!["5 hour".into(), "7 day".into()])]
+        );
+    }
+
+    #[test]
+    fn ring_svg_handles_zero_partial_full_and_warning() {
+        let empty = ring_svg(0.0, false);
+        assert!(!empty.contains("stroke-dasharray"));
+
+        let healthy = ring_svg(95.0, false);
+        assert!(healthy.contains(RING_GREEN));
+        assert!(healthy.contains("stroke-dasharray"));
+
+        let warn = ring_svg(12.0, true);
+        assert!(warn.contains(RING_WARNING));
+        assert!(warn.contains("stroke-dasharray"));
+    }
+
+    #[test]
+    fn low_quota_handles_left_and_used_modes() {
+        let low_left = Window {
+            display_value: 12.0,
+            display_suffix: "left".into(),
+            ..Window::default()
+        };
+        assert!(is_low_quota(&low_left));
+
+        let high_left = Window {
+            display_value: 85.0,
+            display_suffix: "left".into(),
+            ..Window::default()
+        };
+        assert!(!is_low_quota(&high_left));
+
+        let high_used = Window {
+            display_value: 88.0,
+            display_suffix: "used".into(),
+            ..Window::default()
+        };
+        assert!(is_low_quota(&high_used));
+
+        let low_used = Window {
+            display_value: 15.0,
+            display_suffix: "used".into(),
+            ..Window::default()
+        };
+        assert!(!is_low_quota(&low_used));
     }
 }

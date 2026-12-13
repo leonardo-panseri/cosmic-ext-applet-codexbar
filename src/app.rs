@@ -762,12 +762,12 @@ fn meter<'a>(meter: Meter, width: f32, girth: f32) -> Element<'a, Message> {
             .class(cosmic::theme::Container::custom(move |theme| {
                 let cosmic = theme.cosmic();
                 let color = if meter.warning {
-                    cosmic.destructive_color()
+                    Color::from_rgb8(0xe5, 0xa9, 0x1f)
                 } else {
-                    cosmic.accent_color()
+                    Color::from(cosmic.accent_color())
                 };
                 widget::container::Style {
-                    background: Some(Color::from(color).into()),
+                    background: Some(color.into()),
                     border: Border {
                         radius: (girth / 2.0).into(),
                         ..Border::default()

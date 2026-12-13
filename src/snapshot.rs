@@ -124,26 +124,66 @@ impl Snapshot {
         }
     }
 
-    /// The provider's first three windows for the panel's bars, such as 5 hour, 7 day and a
-    /// scoped cap like "Fable only". Scoped caps come after the windows that cover the whole
-    /// provider, so they're the ones left out when there are more.
+    /// The provider's windows for the panel's bars.
+    ///
+    /// For model-family windows (such as Antigravity's `Gemini ...` and `Claude/GPT ...`),
+    /// collapses each family to its most constrained window so the panel stays readable at 2 bars.
+    /// Otherwise takes the first three windows, with scoped caps last.
     pub fn meters(&self, provider: &str) -> Vec<Meter> {
         let windows = self
             .entries
             .iter()
             .find(|entry| entry.provider == provider)
             .map_or(&[][..], |entry| &entry.windows);
+        if let Some(grouped) = family_meters(windows) {
+            return grouped;
+        }
         let general = windows.iter().filter(|window| !window.scoped);
         let scoped = windows.iter().filter(|window| window.scoped);
         general
             .chain(scoped)
             .take(METERS)
-            .map(|window| Meter {
-                value: window.display_value,
-                warning: window.warning,
-            })
+            .map(window_to_meter)
             .collect()
     }
+}
+
+fn window_to_meter(window: &Window) -> Meter {
+    let low = if window.display_suffix == "used" {
+        window.display_value > 80.0
+    } else {
+        window.display_value < 20.0
+    };
+    Meter {
+        value: window.display_value,
+        warning: window.warning || low,
+    }
+}
+
+/// When a provider splits its windows into `Gemini ` and `Claude/GPT ` families, returns one meter
+/// per family showing its most constrained window (lowest remaining, or highest used).
+fn family_meters(windows: &[Window]) -> Option<Vec<Meter>> {
+    let pick = |prefix: &str| -> Option<Meter> {
+        windows
+            .iter()
+            .filter(|w| w.label.starts_with(prefix))
+            .min_by(|a, b| {
+                let score = |w: &Window| {
+                    if w.display_suffix == "used" {
+                        100.0 - w.display_value
+                    } else {
+                        w.display_value
+                    }
+                };
+                score(a).total_cmp(&score(b))
+            })
+            .map(window_to_meter)
+    };
+    let meters: Vec<Meter> = ["Gemini ", "Claude/GPT "]
+        .into_iter()
+        .filter_map(pick)
+        .collect();
+    (!meters.is_empty()).then_some(meters)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -433,6 +473,33 @@ mod tests {
             [10.0, 20.0, 30.0]
         );
         assert!(meters[0].warning && !meters[1].warning);
+    }
+
+    #[test]
+    fn antigravity_meters_collapse_to_lowest_per_family() {
+        let snapshot = parse(
+            br#"{"schemaVersion":1,"entries":[{"provider":"antigravity","windows":[
+                {"label":"Gemini 5-hour","displayValue":86,"displaySuffix":"left"},
+                {"label":"Claude/GPT weekly","displayValue":12,"displaySuffix":"left"},
+                {"label":"Gemini weekly","displayValue":95,"displaySuffix":"left"},
+                {"label":"Claude/GPT 5-hour","displayValue":100,"displaySuffix":"left"}
+            ]}]}"#,
+        )
+        .unwrap();
+        let meters = snapshot.meters("antigravity");
+        assert_eq!(
+            meters,
+            vec![
+                Meter {
+                    value: 86.0,
+                    warning: false
+                },
+                Meter {
+                    value: 12.0,
+                    warning: true
+                },
+            ]
+        );
     }
 
     #[test]
